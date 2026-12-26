@@ -1,5 +1,7 @@
 # Setup on Gentoo (Phase 0)
 
+Sections 1 to 3 as root, 4 to 6 as your own user.
+
 What to install before [checklist 0](checklists/0-freespace-fixed-pose.md): Monado with the
 `sbs_glasses` driver, FreeSpace Open, the FreeSpace 2 data from GOG, and this launcher. The target
 is Gentoo with OpenRC and MATE on Xorg, and an AMD GPU.
@@ -175,6 +177,13 @@ echo "$XDG_RUNTIME_DIR"
 
 Expected: the options, and a directory such as `/run/user/1000`. The launcher refuses to run if
 `XDG_RUNTIME_DIR` is empty. On OpenRC, `elogind` sets it.
+
+Optional: `x11-misc/wmctrl`. Checklist section 4 uses it to move Monado's window if it opens on the
+wrong screen. As root:
+
+```
+emerge --ask x11-misc/wmctrl
+```
 
 ## 7. The glasses' button
 

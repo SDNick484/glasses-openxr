@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Start and stop monado-service."""
+"""Start, watch, and stop monado-service."""
 
 import os
+import re
 import subprocess
 import time
 
 TAIL_LINES = 20
+OLD_LOGS = 5
+
+# What Monado logs. It creates its socket before its compositor, and it can stay
+# up without one, so neither the socket nor a live process means that it works.
+FAILED = "Failed to init compositor"
+CONNECTED = re.compile(r"Client \d+ connected")
 
 
 class ServiceFailed(Exception):
@@ -28,6 +35,16 @@ def _identity(path: str) -> tuple[int, int] | None:
     return st.st_ino, st.st_ctime_ns
 
 
+def _keep_old_logs(path: str) -> None:
+    """Move the last run's log to `path`.1, that one to .2, and so on. The oldest is dropped."""
+    names = [path] + [f"{path}.{n}" for n in range(1, OLD_LOGS + 1)]
+    for older, newer in zip(names[:0:-1], names[-2::-1]):
+        try:
+            os.replace(newer, older)
+        except FileNotFoundError:
+            pass
+
+
 def read_tail(path: str) -> str:
     try:
         with open(path, errors="replace") as f:
@@ -36,15 +53,71 @@ def read_tail(path: str) -> str:
         return ""
 
 
+def shell_code(returncode: int) -> int:
+    """A process killed by a signal, reported as the shell would."""
+    return returncode if returncode >= 0 else 128 - returncode
+
+
+class LogFollower:
+    """Returns what was added to a log since the last read.
+
+    An unfinished last line is returned again, in front of its rest, so a marker
+    that was only half written at one read is whole at the next.
+    """
+
+    def __init__(self, path: str):
+        self._path = path
+        self._offset = 0
+        self._unfinished = b""
+
+    def read(self) -> str:
+        try:
+            with open(self._path, "rb") as f:
+                f.seek(self._offset)
+                new = f.read()
+        except OSError:
+            return ""
+        if not new:
+            return ""
+        self._offset += len(new)
+        text = self._unfinished + new
+        self._unfinished = text[text.rfind(b"\n") + 1:]
+        return text.decode(errors="replace")
+
+
+class ServiceWatch:
+    """Is a service that has created its socket working, and has a client connected?"""
+
+    def __init__(self, service: subprocess.Popen, log_path: str):
+        self._service = service
+        self._log_path = log_path
+        self._log = LogFollower(log_path)
+        self.connected = False
+
+    def check(self) -> None:
+        """Raise ServiceFailed if the service has exited or its compositor failed."""
+        # Asked before the log is read, so that a dead service's last words are in it.
+        code = self._service.poll()
+        text = self._log.read()
+        if CONNECTED.search(text):
+            self.connected = True
+        name = self._service.args[0]
+        if code is not None:
+            raise ServiceFailed(f"{name} exited with code {shell_code(code)}", read_tail(self._log_path))
+        if FAILED in text:
+            raise ServiceFailed(f'{name} logged "{FAILED}"', read_tail(self._log_path))
+
+
 def start_service(argv: list[str], env: dict, log_path: str, *, timeout=20.0, poll=0.1,
                   check=lambda: None) -> subprocess.Popen:
-    """Start the service and wait for its socket.
+    """Start the service and wait for its socket. ServiceWatch tells whether it works.
 
     `check` is called while waiting and may raise to give up. The service is
     stopped before any exception leaves here.
     """
     path = socket_path(env)
     stale = _identity(path)
+    _keep_old_logs(log_path)
     with open(log_path, "wb") as log:
         try:
             # monado-service quits when its stdin is readable and fails to start
@@ -62,11 +135,12 @@ def start_service(argv: list[str], env: dict, log_path: str, *, timeout=20.0, po
         while True:
             check()
             code = proc.poll()
-            if code is not None:
-                raise ServiceFailed(f"{argv[0]} exited with code {code} before creating {path}",
-                                    read_tail(log_path))
             found = _identity(path)
-            if found and found != stale:
+            created = found and found != stale
+            if code is not None:
+                where = "" if created else f" before creating {path}"
+                raise ServiceFailed(f"{argv[0]} exited with code {shell_code(code)}{where}", read_tail(log_path))
+            if created:
                 return proc
             if time.monotonic() >= deadline:
                 raise ServiceFailed(f"{argv[0]} did not create {path} within {timeout:g} s",

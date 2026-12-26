@@ -18,9 +18,9 @@ tried on glasses.
 
 | | State |
 |---|---|
-| Finding the glasses, side by side checks, display backends, state file, and cleanup | unit tested |
+| Finding the glasses, side by side checks, display backends, runtime checks, state file, and cleanup | unit tested |
 | `sbs_glasses` driver found by Monado (`monado-cli test`) | confirmed 2026-12-25, without glasses |
-| Launcher with a real `monado-service` | confirmed 2026-12-25 in a [sandbox](docs/sandbox.md), only up to the compositor, which cannot start there |
+| Launcher with a real `monado-service` | confirmed 2026-12-26 in a [sandbox](docs/sandbox.md), only up to the compositor, which cannot start there. The launcher reports that failure |
 | Stereo picture on VITURE Pro XR, in a window (`xorg-window`) | untested |
 | Direct mode (`xorg-direct`) | untested |
 | FreeSpace 2 (FreeSpace Open 26.2.0) | untested |
@@ -42,5 +42,10 @@ glasses-openxr restore
 ```
 
 `run --help` lists the options. `restore` puts the display back if the launcher was killed.
+
+`run` ends with the game's exit code. It is 2 if something is missing or wrong before the game
+starts, and 3 if Monado fails, before or during the game. Monado's log is
+`$XDG_RUNTIME_DIR/glasses-openxr/monado-service.log`, and the last five before it are kept, as `.1`
+to `.5`.
 
 License: GPL-2.0-or-later. See `LICENSE`.

@@ -8,7 +8,7 @@ from typing import NamedTuple
 SBS_W, SBS_H = 3840, 1080
 
 # Output lines start in column one; mode lines are indented.
-_OUTPUT_LINE_RE = re.compile(r"^(\S+) (?:connected|disconnected|unknown connection)\b")
+_OUTPUT_LINE_RE = re.compile(r"^(\S+) (connected|disconnected|unknown connection)\b")
 _ACTIVE_RE = re.compile(r"^(\S+) connected (?:primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
 
 
@@ -41,10 +41,21 @@ def output_index(text: str, name: str) -> int | None:
     return names.index(name) if name in names else None
 
 
+def output_status(text: str, name: str) -> str | None:
+    """"connected", "disconnected", or "unknown connection". None if `name` is not listed."""
+    for line in text.splitlines():
+        m = _OUTPUT_LINE_RE.match(line)
+        if m and m[1] == name:
+            return m[2]
+    return None
+
+
 def list_outputs(run=subprocess.run) -> tuple[list[Output], str]:
     """(outputs, raw xrandr text), or ([], "") if xrandr fails."""
     try:
-        result = run(["xrandr", "--query"], capture_output=True, text=True, timeout=10)
+        # Its own session: a Ctrl-C in the terminal must not cut a restore short.
+        result = run(["xrandr", "--query"], capture_output=True, text=True, timeout=10,
+                     start_new_session=True)
     except (OSError, subprocess.SubprocessError):
         return [], ""
     if result.returncode != 0:
