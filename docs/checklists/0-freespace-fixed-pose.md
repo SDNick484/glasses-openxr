@@ -135,8 +135,12 @@ Use the main hall or any menu, which is a flat panel at 4 metres. Look at someth
 **left** edge of the picture in the glasses. Close one eye, then the other.
 
 - Correct: the left eye sees slightly **more** of the panel's left side than the right eye does.
-  The difference is about 2 percent of the picture's width, as with a real window.
+  The difference is about 2 percent of the picture's width.
 - Swapped: the left eye sees slightly less of it.
+
+To compare: hold up a finger in front of a far wall. With only the left eye open, the finger sits
+further right against the wall than with only the right eye. The menu should shift the same way
+against the edges of the picture.
 
 - [ ] Eye order (circle one): correct / swapped / cannot tell
 
@@ -156,7 +160,10 @@ metres away has a shift of about 9 pixels between the eyes, and something 100 me
 up close to a wingman or a large ship.
 
 - [ ] A ship close by looks solid and nearer than the stars: ____________ (Expected: yes, but subtle)
-- [ ] It fuses into one image without strain: ____________ (Expected: yes)
+- [ ] A near ship fuses into one image without strain: ____________ (Expected: yes)
+- [ ] Far things (stars, distant ships) fuse too: ____________ (Expected: yes)
+- [ ] Any double image: none / in: ____________ at about ________ metres (Expected: none. The HUD's
+      target box shows the distance to the selected ship)
 - [ ] The HUD: ____________ (Expected: single and sharp, and as far away as the stars, so it can look
       odd where it covers a nearby ship)
 
@@ -171,8 +178,11 @@ where the left and right edges of the picture fall, and measure between the mark
 
 - [ ] Width at 2 metres: ________ cm (Expected: 137 cm if 43 degrees is right)
 
-A clearly different number means that the preset needs changing. To try another diagonal, add for
+A clearly different width means that the preset needs changing. To try another diagonal, add for
 example `--fov-diag 46` after `run`.
+
+- [ ] How much of the HUD is visible: all / cut off at: ____________ (Expected: all of it. `-vr`
+      draws the HUD at half size, towards the middle. **Unverified** on these glasses)
 
 ## 8. Frame rate
 
@@ -184,32 +194,59 @@ In a mission, read `FPS:` near the top left of the picture. It is not shown in t
 
 ## 9. Direct path
 
-Here Monado takes the glasses away from the X desktop. **Read this first: how to get them back by
-hand.** Only the glasses' output is touched, so the laptop's own screen should stay on.
+Here Monado takes the glasses away from the X desktop. Only the glasses' output is touched, so the
+laptop's own screen should stay on. The launcher puts the output back by itself.
 
-The launcher puts the output back by itself. If it does not:
-
-```
-"$G" restore
-```
-
-If that prints `nothing to restore` or fails, do it by hand:
+**Do this first, in case it does not: write a recovery script.** Use the names from section 2:
 
 ```
-xrandr --output "$GLASSES" --set non-desktop 0
-xrandr --output "$GLASSES" --auto --right-of "$PANEL"
-```
-
-If the laptop's screen is unusable too, switch to a text console (Ctrl+Alt+F2), log in, and run the
-same commands there after `export DISPLAY=:0 XAUTHORITY=~/.Xauthority`. Check those two values now:
-
-```
-echo "$DISPLAY $XAUTHORITY"
-echo "GLASSES=$GLASSES PANEL=$PANEL"
+G=~/src/glasses-openxr/glasses-openxr
+GLASSES=DisplayPort-0    # yours
+PANEL=eDP                # yours
+cat > ~/glasses-restore.sh <<END
+export DISPLAY='$DISPLAY'
+export XAUTHORITY='${XAUTHORITY:-$HOME/.Xauthority}'
+export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
+pkill -TERM -f 'glasses-openxr run' && sleep 12
+'$G' restore
+xrandr --output '$GLASSES' --set non-desktop 0
+xrandr --output '$PANEL' --auto --primary
+xrandr --output '$GLASSES' --auto --right-of '$PANEL'
+END
+bash -n ~/glasses-restore.sh && cat ~/glasses-restore.sh
 xrandr --prop | grep -E '^[^[:space:]]+ connected|non-desktop'
 ```
 
-- [ ] Written down somewhere other than this screen: ____________
+- [ ] The script shows real values between all the quotes, and none is empty: ____________
+
+It stops a launcher that is still running (and then waits 12 seconds for it), tries the
+launcher's own `restore`, and then sets the outputs by hand. `nothing to restore` from it is not an
+error. Write it again after a new login, or if the glasses' output name changes.
+
+To get the glasses back:
+
+- **The laptop's screen works:** run `sh ~/glasses-restore.sh` in any terminal.
+- **It does not:** press Ctrl+Alt+F2, log in as the same user, and run this. It needs nothing from
+  the other terminals:
+
+  ```
+  sh ~/glasses-restore.sh
+  ```
+
+  Then go back to the desktop, usually with Ctrl+Alt+F7. If nothing changed, X may have ignored the
+  commands while the console was showing. Go back to the console, run the next line, and return to
+  the desktop within 10 seconds:
+
+  ```
+  (sleep 10; sh ~/glasses-restore.sh) > ~/glasses-restore.log 2>&1 &
+  ```
+
+**Unverified:** all of this has been checked only with a stand-in for `xrandr`. Run the script once
+now, while everything works. The laptop's screen and the glasses should stay as they are, or come
+back after a blink.
+
+- [ ] Trial run: ____________ (Expected: `nothing to restore`, no other message, and both screens on)
+- [ ] The two lines you may need are written down somewhere other than this screen: ____________
 - [ ] Before: `non-desktop` of the glasses is ____________ (Expected: `0`)
 
 Now:
@@ -234,8 +271,8 @@ xrandr --prop | grep -E '^[^[:space:]]+ connected|non-desktop'
 
 - [ ] After: ____________ (Expected: `non-desktop: 0`, and the glasses are a desktop output again)
 - [ ] The glasses are beside the laptop's screen, as before: ____________ (Expected: perhaps not. The
-      launcher does not restore the position. If they show the same picture as the laptop, run the
-      `--auto --right-of` line above)
+      launcher does not restore the position. If they show the same picture as the laptop, run
+      `sh ~/glasses-restore.sh`)
 - [ ] Worked: yes / no
 - [ ] If not, the last 20 lines of the log (`tail -n 20 "$L"`): ____________
 - [ ] Smoother than section 4: yes / no / same: ____________
@@ -253,9 +290,9 @@ pkill -TERM -f 'glasses-openxr run'
       about 10 seconds)
 - [ ] The first terminal says: ____________ (Expected: `exit 143`)
 
-If they do not come back, run `"$G" restore`, then the commands by hand from section 9.
+If they do not come back, run `"$G" restore`, then `sh ~/glasses-restore.sh` from section 9.
 
-- [ ] What was needed: nothing / restore / by hand: ____________
+- [ ] What was needed: nothing / restore / the script: ____________
 
 ## 11. Reconnect
 
@@ -272,7 +309,8 @@ Hold the button for 2 seconds and run it again.
 
 - [ ] The game starts: ____________ (Expected: yes)
 - [ ] The output has the same name as before: ____________ (Expected: perhaps not. It has changed
-      after a reconnect before. The launcher goes by the size, but set `GLASSES` again)
+      after a reconnect before. The launcher goes by the size, but `~/glasses-restore.sh` does
+      not: write it again before you repeat section 9)
 
 ## 12. XREAL without our driver
 
