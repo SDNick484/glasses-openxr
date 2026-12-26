@@ -11,11 +11,13 @@ import time
 
 from . import outputs, xrdriver
 from .display import BackendError, detect_backend, make_backend
-from .runtime import ServiceFailed, read_tail, start_service, stop_service
+from .runtime import ServiceFailed, ServiceWatch, read_tail, shell_code, start_service, stop_service
 
 EXIT_USAGE = 2  # usage or environment problem
-EXIT_RUNTIME = 3  # the OpenXR runtime failed to start
+EXIT_RUNTIME = 3  # the OpenXR runtime failed to start, or failed during the game
 RUNTIME_JSON = "/usr/share/openxr/1/openxr_monado.json"
+SETTLE_S = 1.0  # how long to watch the runtime, once it has a socket, before starting the game
+POLL_S = 0.1
 
 
 class _Interrupted(BaseException):
@@ -143,29 +145,45 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
         if args.fov_diag is not None:
             env["SBS_GLASSES_FOV_DIAG_DEG"] = f"{args.fov_diag:g}"
         log_path = os.path.join(_state_dir(), "monado-service.log")
-        try:
-            service = start_service([args.monado_service], env, log_path, check=signals.check)
-        except ServiceFailed as e:
-            _say(f"the OpenXR runtime failed to start: {e.reason}")
-            if e.log_tail:
-                _say(f"end of {log_path}:\n{e.log_tail.rstrip()}")
-            return EXIT_RUNTIME
+        service = start_service([args.monado_service], env, log_path, check=signals.check)
         _say(f"monado-service log: {log_path}")
         signals.check()
 
+        # The socket comes before the compositor, so a runtime that cannot start
+        # fails just after it. Without this wait, the game would start anyway.
+        watch = ServiceWatch(service, log_path)
+        for _ in range(round(SETTLE_S / POLL_S)):
+            watch.check()
+            nap(POLL_S)
+        watch.check()
+
         game = subprocess.Popen(command, env=dict(os.environ, XR_RUNTIME_JSON=args.runtime_json))
-        while game.poll() is None:
+        announced = finished = False
+        while not finished:
+            # Asked before the runtime is checked, so that a runtime failure that
+            # ended the game is reported as one.
+            finished = game.poll() is not None
             signals.check()
-            try:
-                game.wait(0.1)
-            except subprocess.TimeoutExpired:
-                pass
+            watch.check()
+            if watch.connected and not announced:
+                _say("the game connected to the OpenXR runtime")
+                announced = True
+            if not finished:
+                try:
+                    game.wait(POLL_S)
+                except subprocess.TimeoutExpired:
+                    pass
         if game.returncode:
-            # The runtime can fail after its socket appears, and only its log says so.
-            tail = read_tail(log_path).rstrip()
-            _say(f"the game failed; last lines of {log_path}:\n{tail}")
-        # A game killed by a signal reports it as the shell would.
-        return game.returncode if game.returncode >= 0 else 128 - game.returncode
+            _say(f"the game failed; last lines of {log_path}:\n{read_tail(log_path).rstrip()}")
+        if not watch.connected:
+            _say("warning: the game never connected to the OpenXR runtime, so it did not run in VR")
+        return shell_code(game.returncode)
+    except ServiceFailed as e:
+        when = "failed while the game was running" if game else "failed to start"
+        _say(f"the OpenXR runtime {when}: {e.reason}")
+        if e.log_tail:
+            _say(f"end of {log_path}:\n{e.log_tail.rstrip()}")
+        return EXIT_RUNTIME
     except (outputs.AmbiguousOutput, BackendError, OSError) as e:
         _say(str(e))
         return EXIT_USAGE
@@ -262,6 +280,11 @@ def _main(argv=None, *, run=subprocess.run, list_outputs=None, prompt=_say, slee
         return _restore(run)
     if not command:
         _say("missing game command: glasses-openxr run [options] -- <game command...>")
+        return EXIT_USAGE
+    if not os.path.isfile(args.runtime_json):
+        # A game that cannot find its runtime carries on flat, and says nothing.
+        _say(f"no OpenXR runtime manifest at {args.runtime_json}. "
+             "Install Monado, or name its manifest with --runtime-json")
         return EXIT_USAGE
 
     with _Signals() as signals:

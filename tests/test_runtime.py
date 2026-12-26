@@ -6,7 +6,15 @@ import tempfile
 import unittest
 from unittest import mock
 
-from glasses_openxr.runtime import ServiceFailed, socket_path, start_service, stop_service
+from glasses_openxr.runtime import (
+    CONNECTED,
+    FAILED,
+    LogFollower,
+    ServiceFailed,
+    socket_path,
+    start_service,
+    stop_service,
+)
 
 FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_service.py")
 
@@ -82,6 +90,36 @@ class RuntimeTest(unittest.TestCase):
             proc.stdout.readline()
         stop_service(proc, grace=0.1)
         self.assertEqual(proc.returncode, -9)
+
+    def add_to_log(self, data):
+        with open(self.log, "ab") as f:
+            f.write(data)
+
+    def test_follower_returns_new_text(self):
+        follower = LogFollower(self.log)
+        self.assertEqual(follower.read(), "")  # there is no log yet
+        self.add_to_log(b"one\n")
+        self.assertEqual(follower.read(), "one\n")
+        self.assertEqual(follower.read(), "")
+        self.add_to_log(b"two \xff\n")
+        self.assertEqual(follower.read(), "two \ufffd\n")
+
+    def test_follower_finds_a_marker_split_across_reads(self):
+        for line, found in ((b"ERROR [f] Failed to init compositor 0x1\n", lambda text: FAILED in text),
+                            (b" INFO [client_connected] Client 12 connected\n", CONNECTED.search)):
+            for cut in range(1, len(line)):
+                with self.subTest(line=line, cut=cut):
+                    follower = LogFollower(self.log)
+                    follower.read()
+                    self.add_to_log(line[:cut])
+                    follower.read()
+                    self.add_to_log(line[cut:])
+                    self.assertTrue(found(follower.read()))
+                    self.assertFalse(found(follower.read()))
+                    os.remove(self.log)
+
+    def test_connected_does_not_match_a_disconnect(self):
+        self.assertIsNone(CONNECTED.search(" INFO [client_disconnected] Client 1 disconnected"))
 
 
 if __name__ == "__main__":

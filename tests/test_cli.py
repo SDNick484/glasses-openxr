@@ -32,6 +32,17 @@ def exits(code):
     return [sys.executable, "-c", f"raise SystemExit({code})"]
 
 
+# The real script, without the second of watching the runtime before the game.
+QUICK_SCRIPT = [sys.executable, "-c", f"""
+import runpy, sys
+sys.path.insert(0, {os.path.dirname(HERE)!r})
+from glasses_openxr import cli
+cli.SETTLE_S = 0
+sys.argv[0] = {SCRIPT!r}
+runpy.run_path({SCRIPT!r}, run_name="__main__")
+"""]
+
+
 def write_executable(path, text):
     with open(path, "w") as f:
         f.write(text)
@@ -42,11 +53,13 @@ class FakeXrandr:
     def __init__(self, text=XR):
         self.text = text
         self.calls = []  # every call that is not a query
+        self.queries = 0
         self.on_call = None
         self.fail = []
 
     def __call__(self, argv, **kwargs):
         if argv[1] == "--query":
+            self.queries += 1
             return subprocess.CompletedProcess(argv, 0, stdout=self.text, stderr="")
         self.calls.append(list(argv))
         if self.on_call:
@@ -67,6 +80,9 @@ class CliTest(unittest.TestCase):
         })
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.manifest = self.path("monado.json")
+        with open(self.manifest, "w") as f:
+            f.write("{}")
         self.xrandr = FakeXrandr()
         self.clock = 1_000_000.0
         self.on_sleep = lambda: None
@@ -116,7 +132,26 @@ class CliTest(unittest.TestCase):
         return code
 
     def run_game(self, game, *options, mode="ok"):
-        return self.invoke(["run", "--monado-service", self.service(mode), *options, "--", *game])
+        return self.invoke(["run", "--monado-service", self.service(mode),
+                            "--runtime-json", self.manifest, *options, "--", *game])
+
+    def long_game(self):
+        """A 30 s game that writes its process id. A gated fake service waits for that."""
+        marker = self.path("game.pid")
+        os.environ["FAKE_SERVICE_GATE"] = marker
+        return [sys.executable, "-c",
+                f"import os, time\n"
+                f"with open({marker + '.tmp'!r}, 'w') as f:\n"
+                f"    f.write(str(os.getpid()))\n"
+                f"os.replace({marker + '.tmp'!r}, {marker!r})\n"
+                f"time.sleep(30)\n"]
+
+    def wait_for_log(self, text):
+        """For on_sleep: the watch before the game takes as long as the log needs."""
+        deadline = time.monotonic() + 10
+        while text not in (self.read("glasses-openxr", "monado-service.log") or ""):
+            self.assertLess(time.monotonic(), deadline, f"the log never said {text!r}")
+            time.sleep(0.01)
 
     def test_run_passes_environment_to_game(self):
         game = [sys.executable, "-c", "import os; print(os.environ['XR_RUNTIME_JSON'])"]
@@ -126,12 +161,12 @@ class CliTest(unittest.TestCase):
             saved = os.dup(1)
             os.dup2(captured.fileno(), 1)
             try:
-                code = self.run_game(game, "--runtime-json", "/x/monado.json", "--fov-diag", "44.5")
+                code = self.run_game(game, "--fov-diag", "44.5")
             finally:
                 os.dup2(saved, 1)
                 os.close(saved)
             captured.seek(0)
-            self.assertEqual(captured.read(), "/x/monado.json\n")
+            self.assertEqual(captured.read(), self.manifest + "\n")
         self.assertEqual(code, 0, self.err)
         env = self.service_record()["env"]
         self.assertEqual(env["SBS_GLASSES_ENABLE"], "1")
@@ -328,6 +363,101 @@ class CliTest(unittest.TestCase):
         self.assertIn(self.path("glasses-openxr", "monado-service.log"), self.err)
         self.assertNotIn("fake service is up", self.err)
 
+    def test_runtime_failure_during_the_game(self):
+        for mode, reason in (("die", "exited with code 134"),
+                             ("broken", 'logged "Failed to init compositor"')):
+            with self.subTest(mode=mode):
+                self.xrandr.calls.clear()
+                started = time.monotonic()
+                self.assertEqual(self.run_game(self.long_game(), "--display", "xorg-direct", mode=mode), 3)
+                self.assertLess(time.monotonic() - started, 15)
+                self.assertIn("the OpenXR runtime failed while the game was running: ", self.err)
+                self.assertIn(reason, self.err)
+                self.assertIn("fake service is up", self.err)
+                self.assertNotIn("never connected", self.err)
+                self.assert_gone(int(self.read("game.pid")))
+                self.assert_gone(self.service_record()["pid"])
+                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+                self.assertFalse(self.state_exists())
+                os.remove(self.path("game.pid"))
+
+    def test_runtime_failure_before_the_game(self):
+        waits = {"die": lambda: time.sleep(0.05),
+                 "broken": lambda: self.wait_for_log("Failed to init compositor")}
+        for mode, on_sleep in waits.items():
+            with self.subTest(mode=mode):
+                self.xrandr.calls.clear()
+                self.on_sleep = on_sleep
+                started = self.path("game-started")
+                game = [sys.executable, "-c", f"open({started!r}, 'w').close()"]
+                self.assertEqual(self.run_game(game, "--display", "xorg-direct", mode=mode), 3)
+                self.assertFalse(os.path.exists(started))
+                self.assertIn("the OpenXR runtime failed to start: ", self.err)
+                self.assertIn("fake service is up", self.err)
+                self.assert_gone(self.service_record()["pid"])
+                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+                self.assertFalse(self.state_exists())
+
+    def test_runtime_failure_is_reported_when_the_game_ends_with_it(self):
+        log, marker = self.path("glasses-openxr", "monado-service.log"), self.path("game")
+        os.environ["FAKE_SERVICE_GATE"] = marker
+        game = [sys.executable, "-c",
+                f"import time\n"
+                f"open({marker!r}, 'w').close()\n"
+                f"while 'Failed to init' not in open({log!r}).read():\n"
+                f"    time.sleep(0.001)\n"]
+        self.assertEqual(self.run_game(game, mode="broken"), 3)
+        self.assertIn("Failed to init compositor", self.err)
+
+    def test_run_watches_the_runtime_for_a_second_before_the_game(self):
+        self.assertEqual(self.run_game(QUIT), 0, self.err)
+        self.assertAlmostEqual(self.clock, 1_000_001.0)
+
+    def test_run_says_when_the_game_connects(self):
+        self.on_sleep = lambda: self.wait_for_log("Client 1 connected")
+        self.assertEqual(self.run_game(QUIT, mode="client"), 0)
+        self.assertEqual(self.err.count("the game connected to the OpenXR runtime"), 1)
+        self.assertNotIn("warning", self.err)
+
+    def test_run_warns_when_the_game_never_connected(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                self.assertEqual(self.run_game(exits(code)), code)
+                self.assertIn("warning: the game never connected to the OpenXR runtime, "
+                              "so it did not run in VR", self.err)
+                self.assertNotIn("the game connected", self.err)
+
+    def test_run_exits_2_without_the_manifest(self):
+        text = self.direct_state(pid=self.dead_pid())
+        self.leave_state(text)
+        missing = self.path("no-such-manifest.json")
+        for path in (missing, self.dir):
+            with self.subTest(path=path):
+                self.assertEqual(self.run_game(QUIT, "--runtime-json", path), 2)
+                self.assertIn(path, self.err)
+        self.assertIsNone(self.service_record())
+        self.assertEqual((self.xrandr.queries, self.xrandr.calls), (0, []))
+        self.assertEqual(self.read("glasses-openxr", "state.json"), text)
+
+    def test_signal_during_the_watch_before_the_game(self):
+        self.on_sleep = lambda: signal.raise_signal(signal.SIGTERM)
+        started = self.path("game-started")
+        game = [sys.executable, "-c", f"open({started!r}, 'w').close()"]
+        self.assertEqual(self.run_game(game, "--display", "xorg-direct"), 143)
+        self.assertFalse(os.path.exists(started))
+        self.assert_gone(self.service_record()["pid"])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertFalse(self.state_exists())
+
+    def test_no_log_tail_when_a_signal_ends_the_game(self):
+        # As with Ctrl-C: the game gets the signal too, and fails because of it.
+        game = [sys.executable, "-c",
+                "import os, signal; os.kill(os.getppid(), signal.SIGINT); raise SystemExit(5)"]
+        self.assertEqual(self.run_game(game), 130)
+        self.assertNotIn("the game failed", self.err)
+        self.assertNotIn("fake service is up", self.err)
+        self.assertNotIn("warning", self.err)
+
     def test_restore_on_sigterm(self):
         os.mkdir(self.path("bin"))
         log, marker = self.path("xrandr.log"), self.path("game.pid")
@@ -341,14 +471,10 @@ class CliTest(unittest.TestCase):
             "        f.write(' '.join(sys.argv[1:]) + '\\n')",
             "",
         ]))
-        game = (f"import os, time\n"
-                f"with open({marker + '.tmp'!r}, 'w') as f:\n"
-                f"    f.write(str(os.getpid()))\n"
-                f"os.replace({marker + '.tmp'!r}, {marker!r})\n"
-                f"time.sleep(30)\n")
+        game = self.long_game()
         launcher = subprocess.Popen(
-            [sys.executable, SCRIPT, "run", "--display", "xorg-direct", "--monado-service",
-             self.service("ok"), "--", sys.executable, "-c", game],
+            [*QUICK_SCRIPT, "run", "--display", "xorg-direct", "--runtime-json", self.manifest,
+             "--monado-service", self.service("ok"), "--", *game],
             env=dict(os.environ, PATH=self.path("bin") + os.pathsep + os.environ["PATH"]),
             stderr=subprocess.PIPE, text=True)
         try:
@@ -389,8 +515,8 @@ class CliTest(unittest.TestCase):
         ]))
         game = f"import time; open({marker!r}, 'w').close(); time.sleep(30)"
         launcher = subprocess.Popen(
-            [sys.executable, SCRIPT, "run", "--display", "xorg-direct", "--monado-service",
-             self.service("ok"), "--", sys.executable, "-c", game],
+            [*QUICK_SCRIPT, "run", "--display", "xorg-direct", "--runtime-json", self.manifest,
+             "--monado-service", self.service("ok"), "--", sys.executable, "-c", game],
             env=dict(os.environ, PATH=self.path("bin") + os.pathsep + os.environ["PATH"]),
             stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
