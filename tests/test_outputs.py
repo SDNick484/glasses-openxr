@@ -7,6 +7,7 @@ from glasses_openxr.outputs import (
     Output,
     list_outputs,
     output_index,
+    output_status,
     parse_xrandr,
     pick_sbs_output,
 )
@@ -26,6 +27,11 @@ class OutputsTest(unittest.TestCase):
     def test_index_counts_disconnected(self):
         self.assertEqual(output_index(XR, "DisplayPort-0"), 2)
         self.assertIsNone(output_index(XR, "DP-9"))
+
+    def test_status(self):
+        self.assertEqual(output_status(XR, "DisplayPort-0"), "connected")
+        self.assertEqual(output_status(XR, "HDMI-A-0"), "disconnected")
+        self.assertIsNone(output_status(XR, "DP-9"))
 
     def test_pick(self):
         outs = parse_xrandr(XR)

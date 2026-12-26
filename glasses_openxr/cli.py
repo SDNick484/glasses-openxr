@@ -88,10 +88,10 @@ def _state_path() -> str:
     return os.path.join(_state_dir(), "state.json")
 
 
-def _write_state(backend: str, output: str) -> None:
+def _write_state(backend: str, out: outputs.Output) -> None:
     os.makedirs(_state_dir(), mode=0o700, exist_ok=True)
     with open(_state_path() + ".tmp", "w") as f:
-        json.dump({"backend": backend, "output": output, "pid": os.getpid()}, f)
+        json.dump({"backend": backend, "output": out.name, "x": out.x, "y": out.y, "pid": os.getpid()}, f)
     os.replace(_state_path() + ".tmp", _state_path())
 
 
@@ -119,7 +119,7 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
         sleep(seconds)
         signals.check()
 
-    code = _recover(run)
+    code = _recover(run, sleep)
     if code:
         return code
     signals.check()
@@ -133,10 +133,10 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
             return EXIT_USAGE
 
         name = detect_backend() if args.display == "auto" else args.display
-        backend = make_backend(name, run)
+        backend = make_backend(name, run, sleep=sleep)
         # Written before setup, so there is no moment at which a killed launcher
         # leaves a changed display with no record of it.
-        _write_state(backend.name, out.name)
+        _write_state(backend.name, out)
         extra = backend.setup(out, xrandr_text)
         signals.check()
 
@@ -221,7 +221,7 @@ def _alive(pid) -> bool:
     return True
 
 
-def _recover(run) -> int:
+def _recover(run, sleep) -> int:
     """Before a new run: deal with the state file an earlier one left behind.
 
     0 to carry on, else the exit code to stop with.
@@ -240,23 +240,27 @@ def _recover(run) -> int:
              "If it is not running, run: glasses-openxr restore")
         return EXIT_USAGE
     _say("restoring the display left by an earlier run")
-    code = _restore(run)
+    code = _restore(run, sleep)
     if code:
         _say(f"not starting. Fix the display, then run glasses-openxr restore, or delete {path}")
     return code
 
 
-def _restore(run) -> int:
+def _restore(run, sleep) -> int:
     path = _state_path()
     try:
         with open(path) as f:
             state = json.load(f)
-        backend = make_backend(state["backend"], run, output=state["output"])
+        # The position is a nicety: without a usable one, the output is only turned on.
+        position = (state.get("x"), state.get("y"))
+        if not all(type(n) is int for n in position):
+            position = None
+        backend = make_backend(state["backend"], run, output=state["output"], position=position, sleep=sleep)
         backend.restore()
         os.remove(path)
     except FileNotFoundError:
         print("nothing to restore")
-    except (OSError, ValueError, KeyError, TypeError, BackendError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, BackendError) as e:
         _say(f"cannot restore from {path}: {e}")
         return EXIT_USAGE
     return 0
@@ -277,7 +281,7 @@ def _main(argv=None, *, run=subprocess.run, list_outputs=None, prompt=_say, slee
         _say("XDG_RUNTIME_DIR is not set")
         return EXIT_USAGE
     if args.subcommand == "restore":
-        return _restore(run)
+        return _restore(run, sleep)
     if not command:
         _say("missing game command: glasses-openxr run [options] -- <game command...>")
         return EXIT_USAGE

@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from glasses_openxr import cli
+from fake_xrandr import AUTO, AUTO_POS, OFF, ON, FakeXrandr
 from test_outputs import XR
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,9 +23,6 @@ FAKE = os.path.join(HERE, "fake_service.py")
 
 FLAT_XR = XR.replace("3840x1080+1920+0", "1920x1080+1920+0")
 TWO_XR = XR.replace("DisplayPort-1 connected (", "DisplayPort-1 connected 3840x1080+5760+0 (")
-ON = ["xrandr", "--output", "DisplayPort-0", "--set", "non-desktop", "1"]
-OFF = ["xrandr", "--output", "DisplayPort-0", "--set", "non-desktop", "0"]
-AUTO = ["xrandr", "--output", "DisplayPort-0", "--auto"]
 QUIT = [sys.executable, "-c", "pass"]
 
 
@@ -47,25 +45,6 @@ def write_executable(path, text):
     with open(path, "w") as f:
         f.write(text)
     os.chmod(path, 0o755)
-
-
-class FakeXrandr:
-    def __init__(self, text=XR):
-        self.text = text
-        self.calls = []  # every call that is not a query
-        self.queries = 0
-        self.on_call = None
-        self.fail = []
-
-    def __call__(self, argv, **kwargs):
-        if argv[1] == "--query":
-            self.queries += 1
-            return subprocess.CompletedProcess(argv, 0, stdout=self.text, stderr="")
-        self.calls.append(list(argv))
-        if self.on_call:
-            self.on_call(list(argv))
-        code = 1 if list(argv) in self.fail else 0
-        return subprocess.CompletedProcess(argv, code, stdout="", stderr="boom" if code else "")
 
 
 class CliTest(unittest.TestCase):
@@ -139,6 +118,8 @@ class CliTest(unittest.TestCase):
         """A 30 s game that writes its process id. A gated fake service waits for that."""
         marker = self.path("game.pid")
         os.environ["FAKE_SERVICE_GATE"] = marker
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(marker)  # an earlier game's
         return [sys.executable, "-c",
                 f"import os, time\n"
                 f"with open({marker + '.tmp'!r}, 'w') as f:\n"
@@ -183,7 +164,8 @@ class CliTest(unittest.TestCase):
         game = [sys.executable, "-c", f"import shutil; shutil.copy({source!r}, {copy!r})"]
         self.assertEqual(self.run_game(game, "--display", "xorg-direct"), 0, self.err)
         self.assertEqual(json.loads(self.read("state-copy")),
-                         {"backend": "xorg-direct", "output": "DisplayPort-0", "pid": os.getpid()})
+                         {"backend": "xorg-direct", "output": "DisplayPort-0", "x": 1920, "y": 0,
+                          "pid": os.getpid()})
 
     def test_run_returns_game_exit_code(self):
         self.assertEqual(self.run_game(exits(7)), 7, self.err)
@@ -232,18 +214,18 @@ class CliTest(unittest.TestCase):
     def test_run_exits_2_when_the_game_cannot_start(self):
         self.assertEqual(self.run_game([self.path("no-such-game")], "--display", "xorg-direct"), 2)
         self.assertIn("no-such-game", self.err)
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
         self.assert_gone(self.service_record()["pid"])
 
     def test_run_exits_3_when_service_fails(self):
         self.assertEqual(self.run_game(QUIT, "--display", "xorg-direct", mode="exit"), 3)
         self.assertIn("vulkan init failed", self.err)
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
         self.assertFalse(self.state_exists())
 
     def test_restore_after_game_failure(self):
         self.assertEqual(self.run_game(exits(1), "--display", "xorg-direct"), 1, self.err)
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
 
     def test_signal_during_setup_restores_and_starts_nothing(self):
         def interrupt(argv):
@@ -253,7 +235,7 @@ class CliTest(unittest.TestCase):
         self.xrandr.on_call = interrupt
         before = signal.getsignal(signal.SIGTERM)
         self.assertEqual(self.run_game(QUIT, "--display", "xorg-direct"), 143)
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
         self.assertIsNone(self.service_record())
         self.assertFalse(self.state_exists())
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
@@ -271,7 +253,7 @@ class CliTest(unittest.TestCase):
 
         self.xrandr.on_call = interrupt
         self.assertEqual(self.run_game(QUIT, "--display", "xorg-direct"), 129)
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
         self.assertFalse(self.state_exists())
 
     def test_failed_restore_keeps_state_and_still_disables_sbs(self):
@@ -317,6 +299,7 @@ class CliTest(unittest.TestCase):
 
     def test_run_restores_before_looking_for_the_output(self):
         self.xrandr.text = FLAT_XR
+        self.xrandr.non_desktop = True
         self.leave_state(self.direct_state(pid=self.dead_pid()))
         self.assertEqual(self.run_game(QUIT, "--sbs", "skip"), 2)
         self.assertEqual(self.xrandr.calls, [OFF, AUTO])
@@ -377,9 +360,8 @@ class CliTest(unittest.TestCase):
                 self.assertNotIn("never connected", self.err)
                 self.assert_gone(int(self.read("game.pid")))
                 self.assert_gone(self.service_record()["pid"])
-                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
                 self.assertFalse(self.state_exists())
-                os.remove(self.path("game.pid"))
 
     def test_runtime_failure_before_the_game(self):
         waits = {"die": lambda: time.sleep(0.05),
@@ -395,7 +377,7 @@ class CliTest(unittest.TestCase):
                 self.assertIn("the OpenXR runtime failed to start: ", self.err)
                 self.assertIn("fake service is up", self.err)
                 self.assert_gone(self.service_record()["pid"])
-                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+                self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
                 self.assertFalse(self.state_exists())
 
     def test_runtime_failure_is_reported_when_the_game_ends_with_it(self):
@@ -446,7 +428,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_game(game, "--display", "xorg-direct"), 143)
         self.assertFalse(os.path.exists(started))
         self.assert_gone(self.service_record()["pid"])
-        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO])
+        self.assertEqual(self.xrandr.calls, [ON, OFF, AUTO_POS])
         self.assertFalse(self.state_exists())
 
     def test_no_log_tail_when_a_signal_ends_the_game(self):
@@ -491,7 +473,7 @@ class CliTest(unittest.TestCase):
                 launcher.communicate()
         self.assertEqual(launcher.returncode, 143, err)
         with open(log) as f:
-            self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO)])
+            self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO_POS)])
         self.assert_gone(int(self.read("game.pid")))
         self.assert_gone(self.service_record()["pid"])
         self.assertFalse(self.state_exists())
@@ -534,23 +516,58 @@ class CliTest(unittest.TestCase):
                 launcher.communicate()
         self.assertEqual(launcher.returncode, 130, err)
         with open(log) as f:
-            self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO)])
+            self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO_POS)])
         self.assertFalse(self.state_exists())
 
     def test_restore_command_uses_state_file(self):
-        os.mkdir(self.path("glasses-openxr"))
-        with open(self.path("glasses-openxr", "state.json"), "w") as f:
-            json.dump({"backend": "xorg-direct", "output": "DisplayPort-0", "pid": 1}, f)
-        self.assertEqual(self.invoke(["restore"]), 0, self.err)
-        self.assertEqual(self.xrandr.calls, [OFF, AUTO])
+        for extra, auto in (({"x": 1920, "y": 0}, AUTO_POS), ({}, AUTO), ({"x": "1920", "y": None}, AUTO)):
+            with self.subTest(extra=extra):
+                self.xrandr = FakeXrandr(non_desktop=True)
+                self.leave_state(self.direct_state(pid=1, **extra))
+                self.assertEqual(self.invoke(["restore"]), 0, self.err)
+                self.assertEqual(self.xrandr.calls, [OFF, auto])
+                self.assertFalse(self.state_exists())
+                shutil.rmtree(self.path("glasses-openxr"))
+
+    def test_restore_without_a_mode_keeps_the_state_file(self):
+        self.xrandr = FakeXrandr(non_desktop=True)
+        self.xrandr.autos_needed = 99
+        text = self.direct_state(pid=self.dead_pid(), x=1920, y=0)
+        self.leave_state(text)
+        for argv in (["restore"], ["run", "--runtime-json", self.manifest, "--", *QUIT]):
+            with self.subTest(argv=argv[0]):
+                self.assertEqual(self.invoke(argv), 2)
+                self.assertIn("DisplayPort-0 still has no mode", self.err)
+                self.assertEqual(self.read("glasses-openxr", "state.json"), text)
+
+    def test_run_without_a_mode_afterwards_says_how_to_restore(self):
+        self.xrandr.on_call = lambda argv: setattr(self.xrandr, "autos_needed", 99) if argv == ON else None
+        self.assertEqual(self.run_game(QUIT, "--display", "xorg-direct"), 0, self.err)
+        self.assertIn("could not restore the display: ", self.err)
+        self.assertIn("to try again, run: glasses-openxr restore", self.err)
+        self.assertTrue(self.state_exists())
+
+    def test_an_output_that_is_gone_does_not_block_the_next_run(self):
+        self.xrandr.text = XR.replace("DisplayPort-0", "DisplayPort-7")
+        self.leave_state(self.direct_state(pid=self.dead_pid(), x=1920, y=0))
+        self.assertEqual(self.run_game(QUIT), 0, self.err)
+        self.assertEqual(self.xrandr.calls, [])
         self.assertFalse(self.state_exists())
 
+    def test_run_selects_the_direct_target_only_for_the_direct_backend(self):
+        for name, value in (("xorg-direct", "1"), ("xorg-window", None), ("none", None)):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_game(QUIT, "--display", name), 0, self.err)
+                self.assertEqual(self.service_record()["env"].get("XRT_COMPOSITOR_FORCE_RANDR"), value)
+
     def test_restore_with_a_damaged_state_file(self):
-        os.mkdir(self.path("glasses-openxr"))
-        with open(self.path("glasses-openxr", "state.json"), "w") as f:
-            f.write("{")
-        self.assertEqual(self.invoke(["restore"]), 2)
-        self.assertIn("state.json", self.err)
+        for text in ("{", "[]", "{}"):
+            with self.subTest(text=text):
+                self.leave_state(text)
+                self.assertEqual(self.invoke(["restore"]), 2)
+                self.assertIn("state.json", self.err)
+                self.assertTrue(self.state_exists())
+                shutil.rmtree(self.path("glasses-openxr"))
 
     def test_restore_with_nothing_to_do(self):
         self.assertEqual(self.invoke(["restore"]), 0)
