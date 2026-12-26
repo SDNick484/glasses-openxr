@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from glasses_openxr.runtime import ServiceFailed, socket_path, start_service, stop_service
+
+FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_service.py")
+
+
+class RuntimeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=tmp.name)
+        self.log = os.path.join(tmp.name, "service.log")
+        self.procs = []
+        real = subprocess.Popen
+
+        def record(*args, **kwargs):
+            self.procs.append(real(*args, **kwargs))
+            return self.procs[-1]
+
+        patcher = mock.patch("subprocess.Popen", record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start(self, mode, **kwargs):
+        return start_service([sys.executable, FAKE, mode], self.env, self.log, **kwargs)
+
+    def test_socket_path(self):
+        self.assertEqual(socket_path({"XDG_RUNTIME_DIR": "/x"}), "/x/monado_comp_ipc")
+
+    def test_service_ok(self):
+        proc = self.start("ok")
+        self.addCleanup(stop_service, proc)
+        self.assertIsNone(proc.poll())
+        stop_service(proc)
+        self.assertIsNotNone(proc.returncode)
+
+    def test_service_exit_before_socket(self):
+        with self.assertRaises(ServiceFailed) as caught:
+            self.start("exit")
+        self.assertIn("vulkan init failed", caught.exception.log_tail)
+
+    def test_service_socket_timeout(self):
+        with self.assertRaises(ServiceFailed) as caught:
+            self.start("hang", timeout=0.5)
+        self.assertIn(socket_path(self.env), caught.exception.reason)
+        self.assertIsNotNone(self.procs[0].returncode)
+
+    def test_stale_socket_is_neither_trusted_nor_removed(self):
+        with open(socket_path(self.env), "w"):
+            pass
+        with self.assertRaises(ServiceFailed):
+            self.start("hang", timeout=0.3)
+        self.assertTrue(os.path.exists(socket_path(self.env)))
+
+    def test_missing_program(self):
+        with self.assertRaises(ServiceFailed) as caught:
+            start_service([os.path.join(self.env["XDG_RUNTIME_DIR"], "nope")], self.env, self.log)
+        self.assertIn("nope", caught.exception.reason)
+
+    def test_check_that_raises_stops_the_service(self):
+        def check():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.start("hang", check=check)
+        self.assertIsNotNone(self.procs[0].returncode)
+
+    def test_stop_kills_a_service_that_ignores_sigterm(self):
+        code = ("import signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(30)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        with proc.stdout:
+            proc.stdout.readline()
+        stop_service(proc, grace=0.1)
+        self.assertEqual(proc.returncode, -9)
+
+
+if __name__ == "__main__":
+    unittest.main()

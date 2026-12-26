@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The glasses-openxr command line: `run` a game on the glasses, or `restore` the display."""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from . import outputs, xrdriver
+from .display import BackendError, detect_backend, make_backend
+from .runtime import ServiceFailed, read_tail, start_service, stop_service
+
+EXIT_USAGE = 2  # usage or environment problem
+EXIT_RUNTIME = 3  # the OpenXR runtime failed to start
+RUNTIME_JSON = "/usr/share/openxr/1/openxr_monado.json"
+
+
+class _Interrupted(BaseException):
+    pass
+
+
+class _Signals:
+    """Note the first signal, and act on it only where the code asks.
+
+    Nothing is raised from the handler, so a signal can neither lose track of a
+    child process that is being started nor cut the cleanup short.
+    """
+
+    def __init__(self):
+        self.signum = None
+        self._old = {}
+
+    def __enter__(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            # Leave SIGHUP alone under nohup.
+            if signum == signal.SIGHUP and signal.getsignal(signum) == signal.SIG_IGN:
+                continue
+            self._old[signum] = signal.signal(signum, self._note)
+        return self
+
+    def __exit__(self, *exc):
+        for signum, handler in self._old.items():
+            signal.signal(signum, handler)
+
+    def _note(self, signum, frame):
+        if self.signum is None:
+            self.signum = signum
+
+    def check(self):
+        if self.signum is not None:
+            raise _Interrupted
+
+
+def _say(message: str) -> None:
+    # The terminal may be gone (SIGHUP), and that must not stop the cleanup.
+    try:
+        print(f"glasses-openxr: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="glasses-openxr")
+    commands = parser.add_subparsers(dest="subcommand", required=True)
+    run = commands.add_parser("run", help="run a game on the glasses",
+                              usage="%(prog)s [options] -- <game command...>")
+    run.add_argument("--display", default="auto", choices=["auto", "xorg-direct", "xorg-window", "none"])
+    run.add_argument("--sbs", default="auto", choices=["auto", "button", "skip"])
+    run.add_argument("--output", metavar="NAME")
+    run.add_argument("--device", default="viture-pro-xr", metavar="NAME")
+    run.add_argument("--fov-diag", type=float, metavar="DEG")
+    run.add_argument("--monado-service", default="monado-service", metavar="PATH")
+    run.add_argument("--runtime-json", default=RUNTIME_JSON, metavar="PATH")
+    commands.add_parser("restore", help="restore the display after a launcher that was killed")
+    return parser
+
+
+def _state_dir() -> str:
+    return os.path.join(os.environ["XDG_RUNTIME_DIR"], "glasses-openxr")
+
+
+def _state_path() -> str:
+    return os.path.join(_state_dir(), "state.json")
+
+
+def _write_state(backend: str, output: str) -> None:
+    os.makedirs(_state_dir(), mode=0o700, exist_ok=True)
+    with open(_state_path() + ".tmp", "w") as f:
+        json.dump({"backend": backend, "output": output, "pid": os.getpid()}, f)
+    os.replace(_state_path() + ".tmp", _state_path())
+
+
+def _attempt(what: str, step) -> bool:
+    """One cleanup step. A failure is reported and does not stop the others."""
+    try:
+        step()
+        return True
+    except Exception as e:
+        _say(f"could not {what}: {e}")
+        return False
+
+
+def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -> int:
+    backend = service = game = None
+    switched = False
+    xrandr_text = ""
+
+    def look():
+        nonlocal xrandr_text
+        found, xrandr_text = list_outputs()
+        return found, xrandr_text
+
+    def nap(seconds):
+        sleep(seconds)
+        signals.check()
+
+    code = _recover(run)
+    if code:
+        return code
+    signals.check()
+
+    try:
+        out, switched, reason = xrdriver.ensure_sbs(
+            args.sbs, args.output, list_outputs=look, prompt=prompt, sleep=nap, now=now)
+        signals.check()
+        if out is None:
+            _say(reason)
+            return EXIT_USAGE
+
+        name = detect_backend() if args.display == "auto" else args.display
+        backend = make_backend(name, run)
+        # Written before setup, so there is no moment at which a killed launcher
+        # leaves a changed display with no record of it.
+        _write_state(backend.name, out.name)
+        extra = backend.setup(out, xrandr_text)
+        signals.check()
+
+        env = dict(os.environ, SBS_GLASSES_ENABLE="1", SBS_GLASSES_DEVICE=args.device,
+                   XRT_COMPOSITOR_SCALE_PERCENTAGE="100", **extra)
+        if args.fov_diag is not None:
+            env["SBS_GLASSES_FOV_DIAG_DEG"] = f"{args.fov_diag:g}"
+        log_path = os.path.join(_state_dir(), "monado-service.log")
+        try:
+            service = start_service([args.monado_service], env, log_path, check=signals.check)
+        except ServiceFailed as e:
+            _say(f"the OpenXR runtime failed to start: {e.reason}")
+            if e.log_tail:
+                _say(f"end of {log_path}:\n{e.log_tail.rstrip()}")
+            return EXIT_RUNTIME
+        _say(f"monado-service log: {log_path}")
+        signals.check()
+
+        game = subprocess.Popen(command, env=dict(os.environ, XR_RUNTIME_JSON=args.runtime_json))
+        while game.poll() is None:
+            signals.check()
+            try:
+                game.wait(0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        if game.returncode:
+            # The runtime can fail after its socket appears, and only its log says so.
+            tail = read_tail(log_path).rstrip()
+            _say(f"the game failed; last lines of {log_path}:\n{tail}")
+        # A game killed by a signal reports it as the shell would.
+        return game.returncode if game.returncode >= 0 else 128 - game.returncode
+    except (outputs.AmbiguousOutput, BackendError, OSError) as e:
+        _say(str(e))
+        return EXIT_USAGE
+    finally:
+        if game:
+            _attempt("stop the game", lambda: stop_service(game))
+        if service:
+            _attempt("stop monado-service", lambda: stop_service(service))
+        restored = backend is None or _attempt("restore the display", backend.restore)
+        if switched:
+            _attempt("switch the glasses back", lambda: xrdriver.request("sbs_mode=disable\n"))
+        if not restored:
+            _say("to try again, run: glasses-openxr restore")
+        elif backend:
+            _attempt("remove the state file", lambda: _remove_if_present(_state_path()))
+
+
+def _remove_if_present(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _alive(pid) -> bool:
+    # Zero and negative numbers name process groups, not a launcher.
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def _recover(run) -> int:
+    """Before a new run: deal with the state file an earlier one left behind.
+
+    0 to carry on, else the exit code to stop with.
+    """
+    path = _state_path()
+    try:
+        with open(path, errors="replace") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        state = None  # _restore reports it
+    pid = state.get("pid") if isinstance(state, dict) else None
+    if _alive(pid):
+        _say(f"another run (process {pid}) is using the display. "
+             "If it is not running, run: glasses-openxr restore")
+        return EXIT_USAGE
+    _say("restoring the display left by an earlier run")
+    code = _restore(run)
+    if code:
+        _say(f"not starting. Fix the display, then run glasses-openxr restore, or delete {path}")
+    return code
+
+
+def _restore(run) -> int:
+    path = _state_path()
+    try:
+        with open(path) as f:
+            state = json.load(f)
+        backend = make_backend(state["backend"], run, output=state["output"])
+        backend.restore()
+        os.remove(path)
+    except FileNotFoundError:
+        print("nothing to restore")
+    except (OSError, ValueError, KeyError, TypeError, BackendError) as e:
+        _say(f"cannot restore from {path}: {e}")
+        return EXIT_USAGE
+    return 0
+
+
+def _main(argv=None, *, run=subprocess.run, list_outputs=None, prompt=_say, sleep=time.sleep,
+          now=time.time) -> int:
+    """main(), with the outside world replaceable for tests."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Everything after the first "--" is the game's, options included.
+    split = argv.index("--") if "--" in argv else len(argv)
+    argv, command = argv[:split], argv[split + 1:]
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as e:
+        return e.code
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        _say("XDG_RUNTIME_DIR is not set")
+        return EXIT_USAGE
+    if args.subcommand == "restore":
+        return _restore(run)
+    if not command:
+        _say("missing game command: glasses-openxr run [options] -- <game command...>")
+        return EXIT_USAGE
+
+    with _Signals() as signals:
+        try:
+            code = _session(args, command, signals, run=run,
+                            list_outputs=list_outputs or (lambda: outputs.list_outputs(run)),
+                            prompt=prompt, sleep=sleep, now=now)
+        except _Interrupted:
+            code = EXIT_USAGE  # replaced below
+    return code if signals.signum is None else 128 + signals.signum
+
+
+def main(argv=None) -> int:
+    return _main(argv)
