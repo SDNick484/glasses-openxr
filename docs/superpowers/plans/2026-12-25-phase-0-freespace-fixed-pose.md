@@ -451,3 +451,19 @@ Start from GURU's `media-libs/monado/monado-9999.ebuild`. Changes: `EGIT_REPO_UR
 - [ ] **Step 1: Verify every pull request's checks.** `gh pr checks` for each of the eight pull requests. Expected: all passing, or a stated reason.
 - [ ] **Step 2: Report to the owner in one message:** the eight pull request links in merge order (docs, CI, device, builder, launcher part 1, launcher part 2, ebuild, Phase 0 docs), the branch the ebuild installs from, the checklist path, and what the sandbox experiment showed. Do not start Phase 1. The roadmap says what waits on checklist 0.
 - [ ] **Step 3: Log the work** to the owner's Workbench, if that server is connected, per the owner's instructions (find the workstream first; ask if none or several match).
+
+---
+
+## Corrections made during execution
+
+These override the task text above. They were found by the implementers and reviewers.
+
+- **Task 2:** `XRT_INPUT_GENERIC_HAND_TRACKING_LEFT` no longer exists at the pinned Monado commit. The test uses `XRT_INPUT_HT_UNOBSTRUCTED_LEFT`.
+- **Task 3:** the head keeps its default tracking origin type (`XRT_TRACKING_TYPE_NONE`). Setting `XRT_TRACKING_TYPE_OTHER` leaves an orientation only head 1.6 m below the LOCAL space.
+- **Task 3:** the prober never reads a builder's `priority`. The builder wins over the USB headset builders by its position in `target_builder_list`.
+- **Task 3:** with `SBS_GLASSES_ENABLE` unset and no headset attached, `monado-cli test` lists a "Simulated HMD" and exits 0. It does not print "No HMD found".
+- **Task 5:** `monado-service` exits when its stdin closes, so the launcher holds a pipe open. Monado creates its socket before it creates the compositor, so the launcher also prints the end of the service log when the game exits non-zero.
+- **Task 5:** the state file is written before the display is touched, and a later `run` restores a dead run's display first.
+- **Task 6:** the ebuild tracks `main` of the Monado copy. It does not depend on `media-libs/openxr-loader` or offer an `onnxruntime` flag, because both packages exist only in GURU and the overlay's masters are `gentoo` alone. Games still need an OpenXR loader, installed separately from GURU.
+- **Task 6:** GURU has its own `media-libs/monado-9999`, so the atom to install is `=media-libs/monado-9999::nick`.
+- **Pull requests:** the owner asked for each pull request to be merged as its checks pass, so later branches are based on `main`.
