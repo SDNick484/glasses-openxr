@@ -30,6 +30,7 @@ def main(mode):
     poller = select.epoll()
     poller.register(0, select.EPOLLIN)
 
+    print("fake service is up", flush=True)
     path = os.path.join(runtime_dir, "monado_comp_ipc")
     if os.path.exists(path):
         os.unlink(path)  # as Monado does with a stale socket

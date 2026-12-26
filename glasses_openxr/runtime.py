@@ -28,7 +28,7 @@ def _identity(path: str) -> tuple[int, int] | None:
     return st.st_ino, st.st_ctime_ns
 
 
-def _tail(path: str) -> str:
+def read_tail(path: str) -> str:
     try:
         with open(path, errors="replace") as f:
             return "".join(f.readlines()[-TAIL_LINES:])
@@ -64,13 +64,13 @@ def start_service(argv: list[str], env: dict, log_path: str, *, timeout=20.0, po
             code = proc.poll()
             if code is not None:
                 raise ServiceFailed(f"{argv[0]} exited with code {code} before creating {path}",
-                                    _tail(log_path))
+                                    read_tail(log_path))
             found = _identity(path)
             if found and found != stale:
                 return proc
             if time.monotonic() >= deadline:
                 raise ServiceFailed(f"{argv[0]} did not create {path} within {timeout:g} s",
-                                    _tail(log_path))
+                                    read_tail(log_path))
             time.sleep(poll)
     except BaseException:
         stop_service(proc)

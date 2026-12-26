@@ -11,7 +11,7 @@ import time
 
 from . import outputs, xrdriver
 from .display import BackendError, detect_backend, make_backend
-from .runtime import ServiceFailed, start_service, stop_service
+from .runtime import ServiceFailed, read_tail, start_service, stop_service
 
 EXIT_USAGE = 2  # usage or environment problem
 EXIT_RUNTIME = 3  # the OpenXR runtime failed to start
@@ -117,6 +117,11 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
         sleep(seconds)
         signals.check()
 
+    code = _recover(run)
+    if code:
+        return code
+    signals.check()
+
     try:
         out, switched, reason = xrdriver.ensure_sbs(
             args.sbs, args.output, list_outputs=look, prompt=prompt, sleep=nap, now=now)
@@ -145,6 +150,7 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
             if e.log_tail:
                 _say(f"end of {log_path}:\n{e.log_tail.rstrip()}")
             return EXIT_RUNTIME
+        _say(f"monado-service log: {log_path}")
         signals.check()
 
         game = subprocess.Popen(command, env=dict(os.environ, XR_RUNTIME_JSON=args.runtime_json))
@@ -154,6 +160,10 @@ def _session(args, command, signals, *, run, list_outputs, prompt, sleep, now) -
                 game.wait(0.1)
             except subprocess.TimeoutExpired:
                 pass
+        if game.returncode:
+            # The runtime can fail after its socket appears, and only its log says so.
+            tail = read_tail(log_path).rstrip()
+            _say(f"the game failed; last lines of {log_path}:\n{tail}")
         # A game killed by a signal reports it as the shell would.
         return game.returncode if game.returncode >= 0 else 128 - game.returncode
     except (outputs.AmbiguousOutput, BackendError, OSError) as e:
@@ -178,6 +188,44 @@ def _remove_if_present(path: str) -> None:
         os.remove(path)
     except FileNotFoundError:
         pass
+
+
+def _alive(pid) -> bool:
+    # Zero and negative numbers name process groups, not a launcher.
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def _recover(run) -> int:
+    """Before a new run: deal with the state file an earlier one left behind.
+
+    0 to carry on, else the exit code to stop with.
+    """
+    path = _state_path()
+    try:
+        with open(path, errors="replace") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        state = None  # _restore reports it
+    pid = state.get("pid") if isinstance(state, dict) else None
+    if _alive(pid):
+        _say(f"another run (process {pid}) is using the display. "
+             "If it is not running, run: glasses-openxr restore")
+        return EXIT_USAGE
+    _say("restoring the display left by an earlier run")
+    code = _restore(run)
+    if code:
+        _say(f"not starting. Fix the display, then run glasses-openxr restore, or delete {path}")
+    return code
 
 
 def _restore(run) -> int:

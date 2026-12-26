@@ -57,7 +57,9 @@ class XorgDirect:
         """Run xrandr. None if it worked, else what went wrong."""
         argv = ["xrandr", *args]
         try:
-            result = self._run(argv, capture_output=True, text=True, timeout=10)
+            # Its own session: a Ctrl-C in the terminal must not kill a restore.
+            result = self._run(argv, capture_output=True, text=True, timeout=10,
+                               start_new_session=True)
         except (OSError, subprocess.SubprocessError) as e:
             return f"{' '.join(argv)}: {e}"
         if result.returncode != 0:

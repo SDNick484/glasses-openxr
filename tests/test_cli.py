@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -255,6 +256,78 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.invoke(["restore"]), 0, self.err)
         self.assertFalse(self.state_exists())
 
+    def leave_state(self, text):
+        os.mkdir(self.path("glasses-openxr"))
+        with open(self.path("glasses-openxr", "state.json"), "w") as f:
+            f.write(text)
+
+    def dead_pid(self):
+        child = subprocess.Popen(QUIT)
+        child.wait()
+        return child.pid
+
+    def direct_state(self, **extra):
+        return json.dumps({"backend": "xorg-direct", "output": "DisplayPort-0", **extra})
+
+    def test_run_restores_a_dead_runs_display_first(self):
+        for text in (self.direct_state(pid=self.dead_pid()), self.direct_state(),
+                     self.direct_state(pid="x"), self.direct_state(pid=0)):
+            with self.subTest(text=text):
+                self.xrandr.calls.clear()
+                self.leave_state(text)
+                self.assertEqual(self.run_game(QUIT), 0, self.err)
+                self.assertEqual(self.xrandr.calls, [OFF, AUTO])
+                self.assertFalse(self.state_exists())
+                shutil.rmtree(self.path("glasses-openxr"))
+
+    def test_run_restores_before_looking_for_the_output(self):
+        self.xrandr.text = FLAT_XR
+        self.leave_state(self.direct_state(pid=self.dead_pid()))
+        self.assertEqual(self.run_game(QUIT, "--sbs", "skip"), 2)
+        self.assertEqual(self.xrandr.calls, [OFF, AUTO])
+        self.assertFalse(self.state_exists())
+
+    def test_run_stops_when_the_dead_runs_display_cannot_be_restored(self):
+        self.xrandr.fail = [OFF]
+        text = self.direct_state(pid=self.dead_pid())
+        self.leave_state(text)
+        self.assertEqual(self.run_game(QUIT), 2)
+        self.assertIn("state.json", self.err)
+        self.assertEqual(self.read("glasses-openxr", "state.json"), text)
+        self.assertIsNone(self.service_record())
+
+    def test_run_stops_on_a_damaged_state_file(self):
+        self.leave_state("{")
+        self.assertEqual(self.run_game(QUIT), 2)
+        self.assertIn("state.json", self.err)
+        self.assertEqual(self.read("glasses-openxr", "state.json"), "{")
+        self.assertIsNone(self.service_record())
+
+    def test_run_refuses_while_another_run_is_alive(self):
+        # PermissionError from kill (another user's process) also means alive.
+        for pid, kill in ((os.getppid(), os.kill), (1, mock.Mock(side_effect=PermissionError))):
+            with self.subTest(pid=pid), mock.patch("os.kill", kill):
+                text = self.direct_state(pid=pid)
+                self.leave_state(text)
+                self.assertEqual(self.run_game(QUIT), 2)
+                self.assertIn(str(pid), self.err)
+                self.assertEqual(self.xrandr.calls, [])
+                self.assertEqual(self.read("glasses-openxr", "state.json"), text)
+                self.assertIsNone(self.service_record())
+                shutil.rmtree(self.path("glasses-openxr"))
+
+    def test_run_prints_the_log_tail_when_the_game_fails(self):
+        self.assertEqual(self.run_game(exits(5)), 5)
+        log = self.path("glasses-openxr", "monado-service.log")
+        self.assertIn(f"monado-service log: {log}", self.err)
+        self.assertIn(f"last lines of {log}", self.err)
+        self.assertIn("fake service is up", self.err)
+
+    def test_run_prints_only_the_log_path_when_the_game_succeeds(self):
+        self.assertEqual(self.run_game(QUIT), 0)
+        self.assertIn(self.path("glasses-openxr", "monado-service.log"), self.err)
+        self.assertNotIn("fake service is up", self.err)
+
     def test_restore_on_sigterm(self):
         os.mkdir(self.path("bin"))
         log, marker = self.path("xrandr.log"), self.path("game.pid")
@@ -295,6 +368,47 @@ class CliTest(unittest.TestCase):
             self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO)])
         self.assert_gone(int(self.read("game.pid")))
         self.assert_gone(self.service_record()["pid"])
+        self.assertFalse(self.state_exists())
+
+    def test_group_wide_signal_during_cleanup_still_restores(self):
+        """A second Ctrl-C reaches the whole process group, xrandr included."""
+        os.mkdir(self.path("bin"))
+        log, marker, restoring = self.path("xrandr.log"), self.path("game"), self.path("restoring")
+        write_executable(self.path("bin", "xrandr"), "\n".join([
+            f"#!{sys.executable}",
+            "import sys, time",
+            "if sys.argv[1:] == ['--query']:",
+            f"    sys.stdout.write({XR!r})",
+            "    sys.exit()",
+            "if sys.argv[-2:] == ['non-desktop', '0']:",
+            f"    open({restoring!r}, 'w').close()",
+            "    time.sleep(0.5)",
+            f"with open({log!r}, 'a') as f:",
+            "    f.write(' '.join(sys.argv[1:]) + '\\n')",
+            "",
+        ]))
+        game = f"import time; open({marker!r}, 'w').close(); time.sleep(30)"
+        launcher = subprocess.Popen(
+            [sys.executable, SCRIPT, "run", "--display", "xorg-direct", "--monado-service",
+             self.service("ok"), "--", sys.executable, "-c", game],
+            env=dict(os.environ, PATH=self.path("bin") + os.pathsep + os.environ["PATH"]),
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            for path in (marker, restoring):
+                deadline = time.monotonic() + 10
+                while not os.path.exists(path):
+                    self.assertIsNone(launcher.poll(), "the launcher exited early")
+                    self.assertLess(time.monotonic(), deadline, f"no {path}")
+                    time.sleep(0.02)
+                os.killpg(launcher.pid, signal.SIGINT)
+            _, err = launcher.communicate(timeout=10)
+        finally:
+            if launcher.poll() is None:
+                launcher.kill()
+                launcher.communicate()
+        self.assertEqual(launcher.returncode, 130, err)
+        with open(log) as f:
+            self.assertEqual(f.read().splitlines(), [" ".join(c[1:]) for c in (ON, OFF, AUTO)])
         self.assertFalse(self.state_exists())
 
     def test_restore_command_uses_state_file(self):
