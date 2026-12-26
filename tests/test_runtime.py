@@ -91,6 +91,34 @@ class RuntimeTest(unittest.TestCase):
         stop_service(proc, grace=0.1)
         self.assertEqual(proc.returncode, -9)
 
+    def test_the_last_five_logs_are_kept(self):
+        directory = os.path.dirname(self.log)
+        for name in ("service.log.6", "service.log.old", "other.log"):
+            with open(os.path.join(directory, name), "w") as f:
+                f.write("not ours")
+        for n in range(7):
+            self.add_to_log(b"run %d\n" % n)
+            with self.assertRaises(ServiceFailed):
+                self.start("exit")
+            with open(self.log, "wb") as f:  # only the text above, for the next round
+                f.write(b"")
+        found = {}
+        for name in os.listdir(directory):
+            if name.startswith("service.log") or name == "other.log":
+                with open(os.path.join(directory, name)) as f:
+                    found[name] = f.read()
+        self.assertEqual(found, {
+            "service.log": "",
+            "service.log.1": "run 6\n",
+            "service.log.2": "run 5\n",
+            "service.log.3": "run 4\n",
+            "service.log.4": "run 3\n",
+            "service.log.5": "run 2\n",
+            "service.log.6": "not ours",
+            "service.log.old": "not ours",
+            "other.log": "not ours",
+        })
+
     def add_to_log(self, data):
         with open(self.log, "ab") as f:
             f.write(data)

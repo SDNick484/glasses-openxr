@@ -15,6 +15,7 @@ from .runtime import ServiceFailed, ServiceWatch, read_tail, shell_code, start_s
 
 EXIT_USAGE = 2  # usage or environment problem
 EXIT_RUNTIME = 3  # the OpenXR runtime failed to start, or failed during the game
+DEVICES = ["viture-pro-xr", "xreal-air-2-pro"]  # Monado's sbs_glasses presets
 RUNTIME_JSON = "/usr/share/openxr/1/openxr_monado.json"
 SETTLE_S = 1.0  # how long to watch the runtime, once it has a socket, before starting the game
 POLL_S = 0.1
@@ -72,7 +73,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--display", default="auto", choices=["auto", "xorg-direct", "xorg-window", "none"])
     run.add_argument("--sbs", default="auto", choices=["auto", "button", "skip"])
     run.add_argument("--output", metavar="NAME")
-    run.add_argument("--device", default="viture-pro-xr", metavar="NAME")
+    run.add_argument("--device", default=DEVICES[0], choices=DEVICES)
     run.add_argument("--fov-diag", type=float, metavar="DEG")
     run.add_argument("--monado-service", default="monado-service", metavar="PATH")
     run.add_argument("--runtime-json", default=RUNTIME_JSON, metavar="PATH")

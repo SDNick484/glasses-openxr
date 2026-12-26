@@ -206,6 +206,13 @@ class CliTest(unittest.TestCase):
     def test_run_exits_2_on_usage_error(self):
         self.assertEqual(self.invoke(["run", "--display", "wayland", "--", *QUIT]), 2)
 
+    def test_run_exits_2_on_an_unknown_device(self):
+        self.assertEqual(self.run_game(QUIT, "--device", "viture-pro"), 2)
+        self.assertIn("viture-pro-xr", self.err)
+        self.assertIsNone(self.service_record())
+        self.assertEqual(self.run_game(QUIT, "--device", "xreal-air-2-pro"), 0, self.err)
+        self.assertEqual(self.service_record()["env"]["SBS_GLASSES_DEVICE"], "xreal-air-2-pro")
+
     def test_run_exits_2_without_runtime_dir(self):
         del os.environ["XDG_RUNTIME_DIR"]
         self.assertEqual(self.invoke(["run", "--", *QUIT]), 2)
@@ -394,6 +401,15 @@ class CliTest(unittest.TestCase):
     def test_run_watches_the_runtime_for_a_second_before_the_game(self):
         self.assertEqual(self.run_game(QUIT), 0, self.err)
         self.assertAlmostEqual(self.clock, 1_000_001.0)
+
+    def test_run_keeps_the_log_of_the_run_before(self):
+        self.on_sleep = lambda: self.wait_for_log("Client 1 connected")
+        self.assertEqual(self.run_game(QUIT, mode="client"), 0)
+        first = self.read("glasses-openxr", "monado-service.log")
+        self.on_sleep = lambda: None
+        self.assertEqual(self.run_game(QUIT), 0)
+        self.assertEqual(self.read("glasses-openxr", "monado-service.log.1"), first)
+        self.assertEqual(self.read("glasses-openxr", "monado-service.log"), "fake service is up\n")
 
     def test_run_says_when_the_game_connects(self):
         self.on_sleep = lambda: self.wait_for_log("Client 1 connected")

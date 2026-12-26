@@ -7,6 +7,7 @@ import subprocess
 import time
 
 TAIL_LINES = 20
+OLD_LOGS = 5
 
 # What Monado logs. It creates its socket before its compositor, and it can stay
 # up without one, so neither the socket nor a live process means that it works.
@@ -32,6 +33,16 @@ def _identity(path: str) -> tuple[int, int] | None:
     except FileNotFoundError:
         return None
     return st.st_ino, st.st_ctime_ns
+
+
+def _keep_old_logs(path: str) -> None:
+    """Move the last run's log to `path`.1, that one to .2, and so on. The oldest is dropped."""
+    names = [path] + [f"{path}.{n}" for n in range(1, OLD_LOGS + 1)]
+    for older, newer in zip(names[:0:-1], names[-2::-1]):
+        try:
+            os.replace(newer, older)
+        except FileNotFoundError:
+            pass
 
 
 def read_tail(path: str) -> str:
@@ -106,6 +117,7 @@ def start_service(argv: list[str], env: dict, log_path: str, *, timeout=20.0, po
     """
     path = socket_path(env)
     stale = _identity(path)
+    _keep_old_logs(log_path)
     with open(log_path, "wb") as log:
         try:
             # monado-service quits when its stdin is readable and fails to start
