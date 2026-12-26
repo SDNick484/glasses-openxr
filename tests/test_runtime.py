@@ -53,6 +53,12 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaises(ServiceFailed) as caught:
             self.start("exit")
         self.assertIn("vulkan init failed", caught.exception.log_tail)
+        self.assertIn(f"before creating {socket_path(self.env)}", caught.exception.reason)
+
+    def test_service_exit_just_after_its_socket(self):
+        with self.assertRaises(ServiceFailed) as caught:
+            self.start("die", poll=1.0)
+        self.assertTrue(caught.exception.reason.endswith("exited with code 134"), caught.exception.reason)
 
     def test_service_socket_timeout(self):
         with self.assertRaises(ServiceFailed) as caught:

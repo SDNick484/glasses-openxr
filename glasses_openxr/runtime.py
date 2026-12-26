@@ -135,11 +135,12 @@ def start_service(argv: list[str], env: dict, log_path: str, *, timeout=20.0, po
         while True:
             check()
             code = proc.poll()
-            if code is not None:
-                raise ServiceFailed(f"{argv[0]} exited with code {shell_code(code)} before creating {path}",
-                                    read_tail(log_path))
             found = _identity(path)
-            if found and found != stale:
+            created = found and found != stale
+            if code is not None:
+                where = "" if created else f" before creating {path}"
+                raise ServiceFailed(f"{argv[0]} exited with code {shell_code(code)}{where}", read_tail(log_path))
+            if created:
                 return proc
             if time.monotonic() >= deadline:
                 raise ServiceFailed(f"{argv[0]} did not create {path} within {timeout:g} s",
