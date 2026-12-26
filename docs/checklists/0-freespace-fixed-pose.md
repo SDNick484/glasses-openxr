@@ -34,11 +34,16 @@ The game reads its data from the current directory, so stay in `~/games/freespac
 
 Things to know:
 
-- **Each run overwrites the service log.** Copy it after a section that went wrong:
-  `cp "$L" ~/fs2-section4.log`. It is also gone after a logout.
-- **Look at the end of the log even when nothing complained.** If Monado fails after it has
-  started, the game carries on as an ordinary flat game in a window, and the launcher may say
-  nothing. The sign: the game runs on the laptop and the glasses show only the desktop.
+- **The launcher tells you whether the game is in VR.** When the game reaches Monado, it says
+  `the game connected to the OpenXR runtime`. If that never happened, it says at the end
+  `warning: the game never connected to the OpenXR runtime, so it did not run in VR`, and what you
+  saw was an ordinary flat game.
+- **If Monado fails, the launcher stops with `exit 3`.** It says
+  `the OpenXR runtime failed to start` or `the OpenXR runtime failed while the game was running`,
+  prints the end of Monado's log, and closes the game.
+- **The last five logs are kept**, as `monado-service.log.1` (the run before this one) to
+  `monado-service.log.5`. All of them are gone after a logout, so copy the log of a section that
+  went wrong: `cp "$L" ~/fs2-section4.log`.
 - **The mouse belongs to the game's window** on the laptop, which is 1000x1000. Use Alt+Tab to
   leave it. The game pauses while its window is not focused.
 - **To quit the game**: Shift+Esc from almost anywhere, or close its window.
@@ -110,6 +115,9 @@ If the first has no `SBS Glasses` line, stop. The driver is not in this build of
 "$G" run --display xorg-window --sbs skip -- "$FS2" -vr -fps; echo "exit $?"
 ```
 
+The first time, the game asks for a pilot name, in its own window on the laptop. Type it before you
+put the glasses on.
+
 Two windows open: the game's on the laptop, and one called `Monado`, full screen, on the glasses.
 Drive the menus from the game's window, which shows the whole menu, squeezed. The glasses show only
 the middle of it, about 40 percent across and down. The menu is a large flat panel 4 metres away,
@@ -118,16 +126,47 @@ and you cannot turn your head to see the rest.
 If the menus do not react, the Monado window has the keyboard. Press Alt+Tab until the game's
 window has it.
 
+- [ ] The launcher's lines in the terminal: ____________ (Expected: `monado-service log:` with a
+      path, then `the game connected to the OpenXR runtime`)
 - [ ] A picture in both eyes: ____________ (Expected: yes)
 - [ ] The Monado window covers the glasses exactly: ____________ (Expected: yes. **Unverified**: the
       window manager may put it elsewhere, or draw a border or a panel over it)
 - [ ] Menus work from the laptop's window: ____________ (Expected: yes, perhaps after Alt+Tab)
 - [ ] Options, then F3: "VR Resolution" is ____________ (Expected: `1000x1000`)
 - [ ] Last lines of `tail -n 5 "$L"` while it runs: ____________ (Expected: nothing marked `ERROR`)
+
+With the game still running, in a second terminal. Wait for the launcher's `the game connected` line
+first: `monado-ctl` connects to Monado too, and the launcher cannot tell it from the game.
+
+```
+monado-ctl
+gsettings get org.mate.Marco.general compositing-manager
+```
+
+- [ ] `monado-ctl`: ____________ (Expected: under `Clients:`, one client with `act: 1`, which is the
+      game, and a line with `act: 0` for `monado-ctl` itself. Under `Devices:`,
+      `"SBS Glasses (viture-pro-xr)"`)
+- [ ] `compositing-manager`: ____________ (Expected: `true`, which is MATE's default)
+- [ ] Tearing, or a line that rolls slowly through the picture: ____________ (Expected: perhaps.
+      Monado does not wait for the screen's refresh when it draws in a window)
 - [ ] After quitting: ____________ (Expected: `exit 0`, and the desktop is back on the glasses)
 
-If `exit 2` with `no 3840x1080 output`, repeat section 2. If `exit 3`, Monado did not start, and the
-launcher prints the end of its log.
+If `exit 2` with `no 3840x1080 output`, repeat section 2. If `exit 2` with
+`no OpenXR runtime manifest at`, Monado is not installed as the setup page says. If `exit 3`, Monado
+failed, and the launcher prints the end of its log.
+
+If the Monado window is on the wrong screen, try this in the second terminal while the game runs. It
+is **unverified**, and it needs `x11-misc/wmctrl`. Replace `<glasses x>` with the number after
+`3840x1080+` in section 2, for example 1920. `wmctrl` looks for `Monado` anywhere in a window's
+title, so close other windows that have it there.
+
+```
+wmctrl -r Monado -b remove,fullscreen
+wmctrl -r Monado -e 0,<glasses x>,0,3840,1080
+wmctrl -r Monado -b add,fullscreen
+```
+
+- [ ] Needed: yes / no. If yes, it helped: ____________
 
 ## 5. Eye order
 
@@ -159,6 +198,9 @@ known), so there is no strut near your face to judge by. Space is also mostly fa
 metres away has a shift of about 9 pixels between the eyes, and something 100 metres away has 2. Fly
 up close to a wingman or a large ship.
 
+The two eyes are 63 mm apart. To try another distance, put `OXR_DEBUG_IPD_MM=<mm>` before the
+command, for example `OXR_DEBUG_IPD_MM=66 "$G" run ...`.
+
 - [ ] A ship close by looks solid and nearer than the stars: ____________ (Expected: yes, but subtle)
 - [ ] A near ship fuses into one image without strain: ____________ (Expected: yes)
 - [ ] Far things (stars, distant ships) fuse too: ____________ (Expected: yes)
@@ -173,8 +215,10 @@ up close to a wingman or a large ship.
       life size)
 
 The driver assumes that the picture is 43 degrees across its diagonal, which is 37.9 degrees wide.
-To measure it, stand with your eyes 2 metres from a wall that you can see through the glasses. Mark
-where the left and right edges of the picture fall, and measure between the marks.
+To measure it, stand with your eyes 2 metres from a wall that you can see through the glasses. Close
+one eye. Mark where the left and right edges of the picture fall, both with the same open eye, and
+measure between the marks. With both eyes open, the edges come from different eyes, and the width is
+wrong by up to 6 cm.
 
 - [ ] Width at 2 metres: ________ cm (Expected: 137 cm if 43 degrees is right)
 
@@ -197,29 +241,33 @@ In a mission, read `FPS:` near the top left of the picture. It is not shown in t
 Here Monado takes the glasses away from the X desktop. Only the glasses' output is touched, so the
 laptop's own screen should stay on. The launcher puts the output back by itself.
 
-**Do this first, in case it does not: write a recovery script.** Use the names from section 2:
+**Do this first, in case it does not: write a recovery script.** It uses the two names from section
+2, so run it in that terminal, or set `GLASSES` and `PANEL` again as you did there:
 
 ```
-G=~/src/glasses-openxr/glasses-openxr
-GLASSES=DisplayPort-0    # yours
-PANEL=eDP                # yours
+: "${GLASSES:?run section 2 first}" "${PANEL:?run section 2 first}" &&
+G=~/src/glasses-openxr/glasses-openxr &&
 cat > ~/glasses-restore.sh <<END
 export DISPLAY='$DISPLAY'
 export XAUTHORITY='${XAUTHORITY:-$HOME/.Xauthority}'
 export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
-pkill -TERM -f 'glasses-openxr run' && sleep 12
+pkill -TERM -f 'glasses-openxr run' && sleep 20
 '$G' restore
 xrandr --output '$GLASSES' --set non-desktop 0
 xrandr --output '$PANEL' --auto --primary
 xrandr --output '$GLASSES' --auto --right-of '$PANEL'
 END
 bash -n ~/glasses-restore.sh && cat ~/glasses-restore.sh
-xrandr --prop | grep -E '^[^[:space:]]+ connected|non-desktop'
+xrandr --prop | grep -E '^[^[:space:]]+ (dis)?connected|non-desktop'
 ```
 
-- [ ] The script shows real values between all the quotes, and none is empty: ____________
+- [ ] The script has no empty quotes, and both names in it appear in the `connected` lines printed
+      below it: ____________
 
-It stops a launcher that is still running (and then waits 12 seconds for it), tries the
+If it says `run section 2 first`, the script was not written. Set the two names, and paste the block
+again.
+
+It stops a launcher that is still running (and then waits 20 seconds for it), tries the
 launcher's own `restore`, and then sets the outputs by hand. `nothing to restore` from it is not an
 error. Write it again after a new login, or if the glasses' output name changes.
 
@@ -258,20 +306,25 @@ XRT_COMPOSITOR_LOG=debug "$G" run --display xorg-direct --sbs skip -- "$FS2" -vr
 - [ ] The glasses leave the MATE desktop, and the game's picture appears: ____________ (Expected:
       yes. **Unverified**: this path has never been tried)
 - [ ] While it runs, `grep -i 'direct\|non-desktop\|Will use display' "$L"` prints: ____________
-      (Expected: a `Will use display:` line with `3840x1080`. An error about connecting to a
-      Wayland display is normal, because Monado tries Wayland first)
-- [ ] A window called `Monado` on the laptop's screen: ____________ (Expected: no. If there is one,
-      Monado could not take the glasses and fell back to a window. That counts as "did not work")
+      (Expected: a `Will use display:` line with `3840x1080`)
+
+If Monado cannot take the glasses, the launcher stops with `exit 3`, and the log's end that it prints
+has `No non-desktop output available` or a Vulkan error. That counts as "did not work".
+
+While the game runs, `xrandr` lists the glasses as `disconnected`. That is normal: the X server says
+so about every output that is marked `non-desktop`.
 
 Quit the game. Then:
 
 ```
-xrandr --prop | grep -E '^[^[:space:]]+ connected|non-desktop'
+xrandr --prop | grep -E '^[^[:space:]]+ (dis)?connected|non-desktop'
 ```
 
-- [ ] After: ____________ (Expected: `non-desktop: 0`, and the glasses are a desktop output again)
-- [ ] The glasses are beside the laptop's screen, as before: ____________ (Expected: perhaps not. The
-      launcher does not restore the position. If they show the same picture as the laptop, run
+- [ ] After: ____________ (Expected: the glasses are `connected` with `3840x1080`, and
+      `non-desktop: 0`)
+- [ ] The glasses are beside the laptop's screen: ____________ (Expected: as before. If the
+      launcher could not put them back, it says `could not restore the display:` and why. Then run
+      `"$G" restore`. If that does not help, or if they show the same picture as the laptop, run
       `sh ~/glasses-restore.sh`)
 - [ ] Worked: yes / no
 - [ ] If not, the last 20 lines of the log (`tail -n 20 "$L"`): ____________
@@ -287,7 +340,7 @@ pkill -TERM -f 'glasses-openxr run'
 ```
 
 - [ ] The game closes, and the glasses come back to the desktop: ____________ (Expected: yes, within
-      about 10 seconds)
+      a few seconds, and 20 at the most)
 - [ ] The first terminal says: ____________ (Expected: `exit 143`)
 
 If they do not come back, run `"$G" restore`, then `sh ~/glasses-restore.sh` from section 9.
@@ -365,9 +418,9 @@ Quit the game, then press Enter in the first terminal.
 ## 13. What to send back
 
 - [ ] This file, filled in, and committed on a branch
-- [ ] `$XDG_RUNTIME_DIR/glasses-openxr/monado-service.log`, or the copies you made, for each section
-      that went wrong. Send them privately. Do not commit them without reading them, because they can
-      contain paths with your user name
+- [ ] `$XDG_RUNTIME_DIR/glasses-openxr/monado-service.log`, the older ones beside it (`.1` to `.5`),
+      or the copies you made, for each section that went wrong. Send them privately. Do not commit
+      them without reading them, because they can contain paths with your user name
 - [ ] A photo through one lens, if anything looked wrong
 
 What matters most: eye order (section 5), whether the direct path worked (section 9), and the
