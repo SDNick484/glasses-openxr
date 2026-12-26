@@ -34,10 +34,13 @@ The game reads its data from the current directory, so stay in `~/games/freespac
 
 Things to know:
 
-- **The launcher tells you whether the game is in VR.** When the game reaches Monado, it says
+- **The launcher tells you whether the game reached Monado.** When it does, the launcher says
   `the game connected to the OpenXR runtime`. If that never happened, it says at the end
   `warning: the game never connected to the OpenXR runtime, so it did not run in VR`, and what you
   saw was an ordinary flat game.
+- **Connected is not yet proof of VR.** If the launcher said the game connected, but the glasses
+  show only the desktop while the game is on the laptop's screen, or `monado-ctl` shows `act: 0`
+  for the game, then the game failed to start its VR session and is flat. Record that as a failure.
 - **If Monado fails, the launcher stops with `exit 3`.** It says
   `the OpenXR runtime failed to start` or `the OpenXR runtime failed while the game was running`,
   prints the end of Monado's log, and closes the game.
@@ -324,8 +327,8 @@ xrandr --prop | grep -E '^[^[:space:]]+ (dis)?connected|non-desktop'
       `non-desktop: 0`)
 - [ ] The glasses are beside the laptop's screen: ____________ (Expected: as before. If the
       launcher could not put them back, it says `could not restore the display:` and why. Then run
-      `"$G" restore`. If that does not help, or if they show the same picture as the laptop, run
-      `sh ~/glasses-restore.sh`)
+      `"$G" restore`. If that does not help, if they show the same picture as the laptop, or if
+      they are still `disconnected` and the launcher said nothing, run `sh ~/glasses-restore.sh`)
 - [ ] Worked: yes / no
 - [ ] If not, the last 20 lines of the log (`tail -n 20 "$L"`): ____________
 - [ ] Smoother than section 4: yes / no / same: ____________
